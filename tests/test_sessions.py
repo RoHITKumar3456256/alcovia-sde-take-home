@@ -1,5 +1,8 @@
 """Session buckets, messy-record handling, and reschedule guardrails."""
 
+import json
+from pathlib import Path
+
 from tests.conftest import call_err, call_ok
 
 FUTURE_OK = "2027-01-20T18:00:00+05:30"  # well over 12h notice, no overlap
@@ -173,6 +176,52 @@ def test_failed_reschedule_does_not_change_session(client):
     starts = {s["session_id"]: s["start"] for s in listing["sessions"]}
     assert starts["S001"] == "2026-12-22T18:00:00+05:30"
 
+
+
+
+def test_reschedule_winter_break_refusal(client):
+    # Winter break: 30 Dec to 3 Jan inclusive (meta.now = 2026-12-21 IST)
+    # 30 Dec 2026 is within winter break; should be refused
+    call_err(client, 'reschedule_session', 'P014', 'parent',
+        {'session_id': 'S005', 'new_datetime': '2026-12-30T10:00:00+05:30'},
+        code='invalid_request')
+
+    # 5 Jan 2027 is outside winter break; should be allowed (if other rules pass)
+    out = call_ok(client, 'reschedule_session', 'P014', 'parent',
+        {'session_id': 'S005', 'new_datetime': '2027-01-05T10:00:00+05:30'})
+    assert out['session']['start'] == '2027-01-05T10:00:00+05:30'
+
+
+def test_reschedule_monthly_cap_refused_and_not_logged(client):
+    # Reset to clear action log
+    client.post('/reset')
+    # Reschedule 3 times - should all pass (more than 12h notice, future dates)
+    future_dates = [
+        '2026-12-22T10:00:00+05:30',  # +1 day
+        '2026-12-23T10:00:00+05:30',  # +2 days
+        '2026-12-24T10:00:00+05:30',  # +3 days
+    ]
+    for dt in future_dates:
+        out = call_ok(client, 'reschedule_session', 'P014', 'parent',
+            {'session_id': 'S005', 'new_datetime': dt})
+    # 4th reschedule should be refused (monthly cap)
+    out = call_err(client, 'reschedule_session', 'P014', 'parent',
+        {'session_id': 'S005', 'new_datetime': '2026-12-25T10:00:00+05:30'},
+        code='invalid_request')
+    # Verify the 4th reschedule was NOT logged
+    log_lines = []
+    log_path = Path('actions_log.jsonl')
+    if log_path.exists():
+        log_lines = [json.loads(x) for x in log_path.read_text(encoding='utf-8').splitlines() if x.strip()]
+    assert len(log_lines) == 3, f'Expected 3 log lines, got {len(log_lines)}'
+
+
+def test_reschedule_noop_same_time_refused(client):
+    # Rescheduling to the same time should be refused (no-op -> invalid_request)
+    # S005 starts at 2026-12-29T16:30:00+05:30
+    out = call_err(client, 'reschedule_session', 'P014', 'parent',
+        {'session_id': 'S005', 'new_datetime': '2026-12-29T16:30:00+05:30'},
+        code='invalid_request')
 
 def test_coach_may_reschedule_assigned_student(client):
     # C02 is ST014's coach; S005 is ST014's session.
