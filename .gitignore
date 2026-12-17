@@ -1,0 +1,4 @@
+__pycache__/
+.pytest_cache/
+TypeInPic_Internship_Assessment.*
+actions_log.jsonl
