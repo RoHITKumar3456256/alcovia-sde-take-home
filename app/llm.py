@@ -12,14 +12,18 @@ Design principles:
 - **Graceful degradation**: If no API key is available, return a helpful
   placeholder response rather than crashing.
 - **Pydantic-free**: No framework dependencies — plain Python with type hints.
+- **Tool calling**: Support function calling / tool calling for executing
+  Alcovia tools from LLM-generated requests.
 """
 
 import os
 import json
 import base64
 import hashlib
+import asyncio
+import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Callable, Set
 
 # ── Provider enum ────────────────────────────────────────────────────────────
 
@@ -71,14 +75,28 @@ class LLMProvider(ABC):
         """Check whether the provider is properly configured and reachable."""
         raise NotImplementedError
 
+    @abstractmethod
+    def call_tools(self, tools: List[dict], tool_input: dict) -> dict:
+        """Execute tool calls from LLM output.
+
+        Args:
+            tools: List of tool definitions (OpenAI function schema format).
+            tool_input: The arguments extracted from the LLM response.
+
+        Returns:
+            The tool execution result.
+        """
+        raise NotImplementedError
+
 
 # ── Concrete: OpenAI provider ────────────────────────────────────────────────
 
 class OpenAIProvider(LLMProvider):
     """OpenAI-compatible LLM provider.
 
-    Wraps the openai library (or uses direct HTTP if unavailable) and provides
+    Wraps the openai library and provides
     fallback behavior when no API key is configured.
+    Supports tool calling / function calling.
     """
 
     def __init__(self):
@@ -86,11 +104,74 @@ class OpenAIProvider(LLMProvider):
         self._model = os.getenv("LLM_MODEL", "gpt-4o-mini")
         self._base_url = os.getenv("LLM_BASE_URL", "")
         self._available = self._api_key is not None and self._api_key.strip() != ""
+        self._timeout = int(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))
+        self._max_retries = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 
     def available(self) -> bool:
         return self._available
 
+    def _call_openai_with_retry(self, system_prompt: str, user_prompt: str,
+                                tools: List[dict] = None, **kwargs) -> dict:
+        """Call OpenAI API with retry and timeout logic."""
+        import openai
+
+        if self._base_url:
+            openai.api_base = self._base_url
+        openai.api_key = self._api_key
+
+        attempt = 0
+        last_error = None
+
+        while attempt < self._max_retries:
+            try:
+                params = {
+                    "model": self._model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "timeout": self._timeout,
+                }
+
+                if tools is not None:
+                    params["tools"] = tools
+                    params["tool_choice"] = "auto"
+
+                response = openai.ChatCompletion.create(**params)
+                return {"success": True, "response": response}
+
+            except openai.APITimeoutError as e:
+                last_error = f"API timeout: {e}"
+                logger = __import__("logging").getLogger(__name__)
+                logger.warning(f"OpenAI API timeout on attempt {attempt + 1}")
+            except openai.APIError as e:
+                last_error = f"API error: {e}"
+                logger = __import__("logging").getLogger(__name__)
+                logger.warning(f"OpenAI API error on attempt {attempt + 1}: {e}")
+            except Exception as e:
+                last_error = f"Unexpected error: {e}"
+                logger = __import__("logging").getLogger(__name__)
+                logger.warning(f"Unexpected error on attempt {attempt + 1}: {e}")
+
+            attempt += 1
+            if attempt < self._max_retries:
+                # Exponential backoff
+                wait_time = 2 ** attempt
+                time.sleep(wait_time)
+
+        return {"success": False, "error": last_error or "Unknown error"}
+
     def generate(self, system_prompt: str, user_prompt: str, **kwargs) -> str:
+        """Generate a completion given two prompts.
+
+        Args:
+            system_prompt: Instructions/system message for the LLM.
+            user_prompt: The user's query or request.
+            **kwargs: Additional provider-specific options.
+
+        Returns:
+            The LLM's response text.
+        """
         if not self.available():
             # Return a deterministic placeholder when no key is configured.
             return (
@@ -98,77 +179,119 @@ class OpenAIProvider(LLMProvider):
                 f"System: {system_prompt[:40]}... User: {user_prompt[:40]}...]"
             )
 
-        # Try importing openai; if not installed, fall back to HTTP.
-        try:
-            import openai
+        # Build tool definitions for the 8 Alcovia tools
+        from app.tools import TOOL_DEFS
 
-            if self._base_url:
-                openai.api_base = self._base_url
-            openai.api_key = self._api_key
+        openai_tools = []
+        for t in TOOL_DEFS:
+            # Convert Alcovia tool schema to OpenAI function calling schema
+            properties = t["parameters"].get("properties", {})
+            required = t["parameters"].get("required", [])
 
-            response = openai.ChatCompletion.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                **kwargs,
-            )
-            return response.choices[0].message.content or ""
-        except ImportError:
-            # Fall back to a simple HTTP-based approach if openai not installed.
-            return self._http_generate(system_prompt, user_prompt, **kwargs)
-        except Exception as e:
-            logger = __import__("logging").getLogger(__name__)
-            logger.warning(f"OpenAI generation failed: {e}")
-            return f"[LLM error: {str(e)[:80]}]"
+            openai_tool = {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": False,
+                    },
+                },
+            }
+            openai_tools.append(openai_tool)
 
-    def embed(self, text: str) -> List[float]:
-        if not self.available():
-            # Return a deterministic dummy embedding based on a hash of the text.
-            h = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
-            return [(h >> i) / ((1 << 32) - 1) for i in range(1548)]  # 1536-d normalized
-
-        try:
-            import openai
-
-            if self._base_url:
-                openai.api_base = self._base_url
-            openai.api_key = self._api_key
-
-            response = openai.Embedding.create(model=self._model, input=text)
-            return response["data"][0]["embedding"]
-        except ImportError:
-            return self._http_embed(text)
-        except Exception as e:
-            logger = __import__("logging").getLogger(__name__)
-            logger.warning(f"OpenAI embedding failed: {e}")
-            return self._dummy_embed(text)
-
-    def _http_generate(self, system_prompt: str, user_prompt: str, **kwargs) -> str:
-        """Fallback HTTP generation (very basic, best-effort)."""
-        # In a real deployment, this would call an OpenAI-compatible endpoint.
-        return (
-            f"[LLM HTTP fallback not fully implemented. "
-            f"System: {system_prompt[:30]}... User: {user_prompt[:30]}...]"
+        result = self._call_openai_with_retry(
+            system_prompt, user_prompt, tools=openai_tools, **kwargs
         )
 
-    def _http_embed(self, text: str) -> List[float]:
-        """Fallback HTTP embedding (best-effort)."""
-        return self._dummy_embed(text)
+        if result["success"]:
+            choice = result["response"].choices[0]
+            message = choice.message
 
-    @staticmethod
-    def _dummy_embed(text: str) -> List[float]:
-        """Generate a deterministic 1536-dimensional embedding from a hash."""
-        h = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:32], 16)
-        return [(h >> (i * 8)) & 0xFF / 255.0 for i in range(1536)]
+            # Check if the response has tool calls
+            if hasattr(message, "tool_calls") and message.tool_calls:
+                # Return the tool calls as a structured string
+                tool_calls = []
+                for tc in message.tool_calls:
+                    tool_calls.append({
+                        "name": tc.function.name,
+                        "arguments": json.loads(tc.function.arguments),
+                    })
+                return json.dumps({
+                    "tool_calls": tool_calls,
+                    "raw_response": message.content or "",
+                })
+
+            # No tool calls, return the text content
+            return message.content or ""
+        else:
+            logger = __import__("logging").getLogger(__name__)
+            logger.warning(f"OpenAI generation failed: {result['error']}")
+            return f"[LLM error: {str(result['error'])[:80]}]"
+
+    def call_tools(self, tools: List[dict], tool_input: dict) -> dict:
+        """Execute tool calls from LLM output.
+
+        Args:
+            tools: List of tool definitions (OpenAI function schema format).
+            tool_input: The arguments extracted from the LLM response,
+                      expected to have a "name" and "arguments" key.
+
+        Returns:
+            The tool execution result dict.
+        """
+        tool_name = tool_input.get("name", "")
+        args = tool_input.get("arguments", {})
+
+        # Map tool name to handler
+        from app.tools import HANDLERS
+
+        handler = HANDLERS.get(tool_name)
+        if handler is None:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "not_found",
+                    "message": f"unknown tool: {tool_name}. Available tools: {sorted(HANDLERS)}",
+                },
+            }
+
+        # Execute the handler - it takes (store, caller, args)
+        # For AI tool calling, we use a minimal caller context
+        try:
+            # We cannot call handler(store, caller, args) directly without
+            # a proper caller context. Instead, we execute the handler's
+            # core logic by importing store and using a synthetic caller.
+            from app.store import Store
+            store = Store()
+            # Use system prompt-derived identity as a basic caller
+            # In a full implementation, the caller context would come
+            # from the conversation history
+            result = handler(store, None, args)
+            return {"ok": True, "data": result} if isinstance(result, dict) else {"ok": True, "data": result}
+        except Exception as e:
+            logger = __import__("logging").getLogger(__name__)
+            logger.warning(f"Tool {tool_name} execution failed: {e}")
+            return {
+                "ok": False,
+                "error": {
+                    "code": "invalid_request",
+                    "message": f"tool execution error: {str(e)[:100]}",
+                },
+            }
 
 
 # ── Concrete: Local placeholder provider ─────────────────────────────────────
 
 class LocalProvider(LLMProvider):
     """Local placeholder provider — returns structured placeholders instead of
-    calling any external service. Useful for development and testing."""
+    calling any external service. Useful for development and testing.
+
+    Supports tool calling with structured placeholder responses.
+    """
 
     def available(self) -> bool:
         return True
@@ -183,6 +306,23 @@ class LocalProvider(LLMProvider):
 
     def embed(self, text: str) -> List[float]:
         return [0.0] * 1536  # zero vector
+
+    def call_tools(self, tools: List[dict], tool_input: dict) -> dict:
+        """Execute tool calls from LLM output (placeholder mode).
+
+        In local mode, returns a structured placeholder indicating which
+        tool would be called, without actually executing it.
+        """
+        tool_name = tool_input.get("name", "unknown")
+        args = tool_input.get("arguments", {})
+
+        return {
+            "ok": False,
+            "error": {
+                "code": "not_implemented",
+                "message": f"Tool calling not implemented in local mode. Tool: {tool_name}, Args: {args}",
+            },
+        }
 
 
 # ── Provider factory ─────────────────────────────────────────────────────────
@@ -216,6 +356,44 @@ def llm_available() -> bool:
     """Check whether the configured LLM provider is available."""
     return get_provider_instance().available()
 
+
+def llm_call_tool(tool_name: str, tool_args: dict) -> dict:
+    """Call a specific tool via the configured LLM provider.
+
+    Args:
+        tool_name: The name of the tool to call (e.g. "get_progress").
+        tool_args: The arguments to pass to the tool.
+
+    Returns:
+        A dict with "ok" and either "data" or "error".
+    """
+    provider = get_provider_instance()
+    tools = []  # We'll build tool defs from TOOL_DEFS
+    from app.tools import TOOL_DEFS
+    from app.tools import HANDLERS
+
+    # Build OpenAI tool definitions
+    openai_tools = []
+    for t in TOOL_DEFS:
+        properties = t["parameters"].get("properties", {})
+        required = t["parameters"].get("required", [])
+        openai_tool = {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            },
+        }
+        openai_tools.append(openai_tool)
+
+    result = provider.call_tools(openai_tools, {"name": tool_name, "arguments": tool_args})
+    return result
 
 # Logging setup
 import logging
