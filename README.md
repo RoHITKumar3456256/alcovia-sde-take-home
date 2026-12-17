@@ -1,6 +1,6 @@
 # Alcovia SDE — Tool Layer Backend SaaS
 
-**Branch**: production-v2 (commit fd031da) · **V1 baseline**: fab447e (86 tests, unchanged)
+**Branch**: production-v2 (commit 5bfda7a) · **V1 baseline**: fab447e (86 tests, unchanged, 91 test suite)
 
 ## Quick start
 
@@ -49,9 +49,12 @@ The system loads from `data/*.json` on startup. Key data:
 - Health check endpoint would require `app/main.py` modification (constrained)
 - Structured logging and correlation IDs are not implemented
 - OpenAI API requires `OPENAI_API_KEY`; mocked tests run without it
+- Winter-break restriction (30 Dec–3 Jan IST) and monthly reschedule cap (3/month) are enforced in `app/tools.py`; refused actions are not logged to `actions_log.jsonl`
+- RBAC rules: `teen` → only themself; `parent` → linked children only; `coach` → assigned students only. Cross-family access is forbidden and tested in `tests/test_authz.py`
+```
 
 ## Run the tests
 
 ```bash
-python -m pytest tests -q    # 86 passed in ~3s
+python -m pytest tests -q    # 91 passed in ~3s
 ```
