@@ -251,24 +251,9 @@ def reschedule_session(store, caller, args):
             "rescheduling is not allowed during winter break (30 Dec to 3 Jan)"
         )
     # Monthly cap: refuse if student already has 3 reschedules in the same calendar month
-    # Count from actions_log.jsonl
-    calendar_month = new_dt.month
-    calendar_year = new_dt.year
-    reschedule_count = 0
-    try:
-        with open("actions_log.jsonl", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    record = json.loads(line)
-                    if record.get("tool") == "reschedule_session":
-                        action_dt_str = record.get("at", "")
-                        action_dt = parse_datetime(action_dt_str)
-                        if action_dt.year == calendar_year and action_dt.month == calendar_month:
-                            reschedule_count += 1
-                except (json.JSONDecodeError, ValueError):
-                    continue
-    except FileNotFoundError:
-        pass
+    reschedule_count = store.count_reschedules_this_month(
+        session["student_id"], new_dt.month, new_dt.year
+    )
     if reschedule_count >= 3:
         raise invalid_request(
             "student has already rescheduled 3 times this month; the 4th reschedule is refused"

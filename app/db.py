@@ -36,21 +36,68 @@ logger = logging.getLogger(__name__)
 
 _DATABASE_URL = os.getenv("DATABASE_URL")
 _pool = None
+_db_loop = None
+_db_thread = None
+
+
+def _ensure_db_loop():
+    """Ensure a dedicated background event loop is running for asyncpg."""
+    global _db_loop, _db_thread
+    if _db_loop is not None and _db_loop.is_running():
+        return _db_loop
+    import threading
+    ready = threading.Event()
+
+    def _run():
+        global _db_loop
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        _db_loop = loop
+        ready.set()
+        loop.run_forever()
+
+    _db_thread = threading.Thread(target=_run, daemon=True, name="alcovia-db-loop")
+    _db_thread.start()
+    ready.wait(timeout=5)
+    return _db_loop
+
+
+async def _get_or_create_pool():
+    """Lazily create and return the asyncpg connection pool on the DB loop."""
+    global _pool
+    if _pool is not None:
+        return _pool
+    if not _DATABASE_URL:
+        return None
+    import asyncpg
+    _pool = await asyncpg.create_pool(
+        _DATABASE_URL,
+        min_size=1,
+        max_size=10,
+        timeout=10,
+        command_timeout=30,
+        statement_cache_size=0,
+    )
+    logger.info("PostgreSQL connection pool created via DATABASE_URL")
+    return _pool
+
+
+def run_db(coro_fn, timeout: float = 15.0):
+    """Run an async DB coroutine on the dedicated DB loop from sync code."""
+    loop = _ensure_db_loop()
+
+    async def _runner():
+        pool = await _get_or_create_pool()
+        if pool is None:
+            return None
+        return await coro_fn(pool)
+
+    future = asyncio.run_coroutine_threadsafe(_runner(), loop)
+    return future.result(timeout=timeout)
+
 
 if _DATABASE_URL:
-    try:
-        import asyncpg
-
-        _pool = asyncpg.create_pool(
-            _DATABASE_URL,
-            min_size=1,
-            max_size=10,
-            command_timeout=60,
-        )
-        logger.info("PostgreSQL connection pool created via DATABASE_URL")
-    except Exception as e:
-        logger.warning(f"Failed to create PostgreSQL pool: {e}")
-        _pool = None
+    logger.info("DATABASE_URL configured — PostgreSQL pool will initialize on demand")
 else:
     logger.info("DATABASE_URL not set — PostgreSQL disabled, using in-memory only")
 
@@ -465,10 +512,10 @@ async def count_reschedules_this_month(conn, student_id: str, calendar_month: in
     result = await conn.fetchval(
         """SELECT COUNT(*) FROM audit_log
            WHERE tool = 'reschedule_session'
-           AND caller_id = $1
+           AND student_id = $1
            AND EXTRACT(MONTH FROM at AT TIME ZONE 'Asia/Kolkata') = $2
            AND EXTRACT(YEAR FROM at AT TIME ZONE 'Asia/Kolkata') = $3""",
-        student_id, calendar_month, calendar_year
+        student_id.upper(), calendar_month, calendar_year
     )
     return result or 0
 

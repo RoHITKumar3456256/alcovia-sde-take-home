@@ -18,9 +18,13 @@ from pathlib import Path
 # Try to import the PostgreSQL abstraction layer; if it is not available
 # (no DATABASE_URL, pool None), we fall back to pure in-memory operation.
 try:
-    from app.db import _pool as _pg_pool, async_get_student, async_get_session, \
-        async_sessions_for_student, async_progress_for_student
-    _PG_AVAILABLE = _pg_pool is not None
+    from app.db import (
+        _DATABASE_URL as _PG_DATABASE_URL,
+        run_db,
+        insert_audit_record,
+        count_reschedules_this_month as _pg_count_reschedules,
+    )
+    _PG_AVAILABLE = bool(_PG_DATABASE_URL)
     logger = __import__("logging").getLogger(__name__)
     if _PG_AVAILABLE:
         logger.info("PostgreSQL backend is available — Store will use PostgreSQL first for audit logging")
@@ -276,43 +280,43 @@ class Store:
             except Exception:
                 pass
 
-    async def _pg_append_action(self, record: dict) -> None:
-        """Append an action record to PostgreSQL audit_log table."""
-        if _pool is None:
-            return
-        import json
-        line = json.dumps(record, ensure_ascii=False)
-        await insert_audit_record(
-            _pool,
-            record.get("tool", "reschedule_session"),
-            record.get("caller_id", "").upper(),
-            record.get("role", "").strip().lower(),
-            record.get("at", ""),
-            session_id=record.get("session_id"),
-            student_id=record.get("student_id", "").upper(),
-            old_start=record.get("old_start"),
-            new_datetime=record.get("new_datetime"),
-            reason=record.get("reason"),
-            summary=record.get("summary"),
-            task_id=record.get("task_id"),
-            feedback_id=record.get("feedback_id"),
-        )
+    async def _pg_append_action(self, pool, record: dict) -> None:
+        """Append an action record to PostgreSQL audit_log table inside a transaction."""
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await insert_audit_record(
+                    conn,
+                    record.get("tool", "reschedule_session"),
+                    record.get("caller_id", "").upper(),
+                    record.get("role", "").strip().lower(),
+                    record.get("at", ""),
+                    session_id=record.get("session_id"),
+                    student_id=record.get("student_id", "").upper(),
+                    old_start=record.get("old_start"),
+                    new_datetime=record.get("new_datetime"),
+                    reason=record.get("reason"),
+                    summary=record.get("summary"),
+                    task_id=record.get("task_id"),
+                    feedback_id=record.get("feedback_id"),
+                )
 
     def append_action(self, record: dict) -> None:
         """Append an action record using PostgreSQL when available, JSONL fallback."""
-        if _PG_AVAILABLE and _pool is not None:
-            import asyncio
+        pg_ok = False
+        if _PG_AVAILABLE:
             try:
-                asyncio.get_event_loop().create_task(
-                    self._pg_append_action(record)
-            )
+                run_db(lambda pool: self._pg_append_action(pool, record))
+                pg_ok = True
             except Exception as e:
                 logger.warning(f"PostgreSQL append_action failed: {e}. Falling back to JSONL.")
-                # Fall through to JSONL fallback below
         line = json.dumps(record, ensure_ascii=False)
         with self.lock:
-            with LOG_PATH.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            try:
+                with LOG_PATH.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError as e:
+                if not pg_ok:
+                    logger.warning(f"JSONL append_action failed ({e}) and PostgreSQL unavailable.")
 
     def reschedule(self, session: dict, new_raw: str, new_dt) -> None:
         """Move a future scheduled session to a new time."""
@@ -330,42 +334,37 @@ class Store:
         
         Uses PostgreSQL audit_log table when available, JSONL fallback otherwise.
         """
-        if _PG_AVAILABLE and _pool is not None:
-            import asyncio
+        if _PG_AVAILABLE:
             try:
-                return asyncio.get_event_loop().run_until_complete(
-                    _count_reschedules_this_month_pg(
-                        student_id, calendar_month, calendar_year
+                return run_db(
+                    lambda pool: _pg_count_reschedules(
+                        pool, student_id, calendar_month, calendar_year
                     )
-                )
-            except Exception:
-                logger.warning("PostgreSQL count failed, falling back to JSONL")
-        
+                ) or 0
+            except Exception as e:
+                logger.warning(f"PostgreSQL count failed ({e}), falling back to JSONL")
+
         # Fallback to JSONL counting
         try:
+            filtered_count = 0
             with open(LOG_PATH, encoding="utf-8") as f:
-                count = sum(1 for line in f if '"tool": "reschedule_session"' in line
-                           and f'"caller_id": "{student_id.upper()}"' in line
-                           and f'"at"' in line)
-                # Check month/year filtering
-                ist = timezone(timedelta(hours=5, minutes=30))
-                filtered_count = 0
-                with open(LOG_PATH, encoding="utf-8") as f:
-                    for line in f:
-                        try:
-                            record = json.loads(line)
-                            at_str = record.get("at", "")
-                            if record.get("tool") == "reschedule_session":
-                                # Parse the IST timestamp and check month/year
-                                if at_str:
-                                    dt = datetime.fromisoformat(at_str.replace('Z', '+00:00'))
-                                    dt_ist = dt.astimezone(ist)
-                                    if dt_ist.year == calendar_year and dt_ist.month == calendar_month:
-                                        filtered_count += 1
-                        except (json.JSONDecodeError, ValueError):
+                for line in f:
+                    try:
+                        record = json.loads(line)
+                        if record.get("tool") != "reschedule_session":
                             continue
-                return filtered_count
-        except FileNotFoundError:
+                        if record.get("student_id", "").upper() != student_id.upper():
+                            continue
+                        at_str = record.get("at", "")
+                        if at_str:
+                            dt = parse_datetime(at_str)
+                            dt_ist = dt.astimezone(_IST)
+                            if dt_ist.year == calendar_year and dt_ist.month == calendar_month:
+                                filtered_count += 1
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+            return filtered_count
+        except OSError:
             return 0
 
     def count_reschedules_this_month(self, student_id: str, calendar_month: int, calendar_year: int) -> int:
@@ -373,9 +372,7 @@ class Store:
         
         Uses PostgreSQL when available, JSONL fallback otherwise.
         """
-        if _PG_AVAILABLE and _pool is not None:
-            return self.count_reschedules_this_month_pg(student_id, calendar_month, calendar_year)
-        return 0
+        return self.count_reschedules_this_month_pg(student_id, calendar_month, calendar_year)
 
 
 def parse_datetime(value: str) -> datetime:
