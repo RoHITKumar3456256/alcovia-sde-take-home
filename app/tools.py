@@ -11,7 +11,8 @@ from datetime import datetime, timedelta
 
 from .authz import can_access, require_family_action, require_student_access
 from .errors import forbidden, invalid_request, needs_clarification, not_found
-from .store import parse_datetime
+import json
+from .store import parse_datetime, _IST
 
 MIN_NOTICE = timedelta(hours=12)  # latest FAQ F017 (2026-09-01) policy
 
@@ -242,6 +243,27 @@ def reschedule_session(store, caller, args):
             "only future scheduled sessions can be rescheduled "
             f"(session {session['session_id']} is {session['status']} at {session['start']})"
         )
+    # Winter break refusal (FAQ F016: no sessions from 30 Dec to 3 Jan)
+    wb_start = datetime(store.now.year, 12, 30, 0, 0, 0, tzinfo=_IST)
+    wb_end = datetime(store.now.year + 1, 1, 3, 23, 59, 59, tzinfo=_IST)
+    if wb_start <= new_dt <= wb_end:
+        raise invalid_request(
+            "rescheduling is not allowed during winter break (30 Dec to 3 Jan)"
+        )
+    # Monthly cap: refuse if student already has 3 reschedules in the same calendar month
+    reschedule_count = store.count_reschedules_this_month(
+        session["student_id"], new_dt.month, new_dt.year
+    )
+    if reschedule_count >= 3:
+        raise invalid_request(
+            "student has already rescheduled 3 times this month; the 4th reschedule is refused"
+        )
+    # No-op check: rescheduling to the same time is refused
+    if new_dt == session["start_dt"]:
+        raise invalid_request(
+            "rescheduling to the same time is not allowed (no-op); provide a new time"
+        )
+    # Keep existing rules
     if new_dt < store.now + MIN_NOTICE:
         raise invalid_request(
             "sessions must be rescheduled with at least 12 hours' notice "
@@ -278,6 +300,8 @@ def escalate_to_coach(store, caller, args):
     reason = _req_str(args, "reason")
     summary = _req_str(args, "summary")
     student = _student_or_404(store, student_id)
+    if student["status"] == "paused":
+        raise invalid_request("cannot act on a paused student")
     require_family_action(caller)
     require_student_access(store, caller, student_id)
     with store.lock:
@@ -304,6 +328,8 @@ def log_feedback(store, caller, args):
     student_id = _req_str(args, "student_id")
     text = _req_str(args, "text")
     student = _student_or_404(store, student_id)
+    if student["status"] == "paused":
+        raise invalid_request("cannot act on a paused student")
     require_family_action(caller)
     require_student_access(store, caller, student_id)
     with store.lock:

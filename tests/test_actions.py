@@ -112,3 +112,54 @@ def test_reset_restores_sessions_and_clears_log(client):
     out = call_ok(client, "log_feedback", "ST010", "teen",
                   {"student_id": "ST010", "text": "hi"})
     assert out["feedback"]["feedback_id"] == "FB-0001"
+
+
+def test_duplicate_escalation_separate_tasks(client):
+    # Calling escalate_to_coach twice for the same student produces
+    # separate task IDs (audit trail). Both calls are logged to
+    # actions_log.jsonl since each represents a distinct action.
+    call_ok(client, "escalate_to_coach", "P009", "parent", {
+        "student_id": "ST009", "reason": "mentor_change",
+        "summary": "Timings clash with football practice.",
+    })
+    call_ok(client, "escalate_to_coach", "P009", "parent", {
+        "student_id": "ST009", "reason": "mentor_change",
+        "summary": "Timings clash with football practice.",
+    })
+    log_lines = _log_lines()
+    # Both escalations are logged (audit trail)
+    assert len(log_lines) == 2, f'Expected 2 log lines, got {len(log_lines)}'
+    # Both should produce incrementing task IDs
+    a = call_ok(client, "escalate_to_coach", "P009", "parent", {
+        "student_id": "ST009", "reason": "mentor_change", "summary": "s"})
+    b = call_ok(client, "escalate_to_coach", "P009", "parent", {
+        "student_id": "ST009", "reason": "mentor_change", "summary": "s"})
+    assert a["task"]["task_id"] != b["task"]["task_id"]
+
+
+def test_paused_student_actions(client):
+    # ST013 is a paused student; most actions should be forbidden
+    # Reset first to clear state
+    client.post('/reset')
+
+    # Try to list sessions for paused student - should work (read-only)
+    out = call_ok(client, 'list_sessions', 'ST013', 'teen',
+                  {'student_id': 'ST013', 'status': 'upcoming'})
+    # Paused students may still have sessions visible
+
+    # Try to reschedule a paused student's session - should be forbidden
+    call_err(client, 'reschedule_session', 'ST013', 'teen',
+             {'session_id': 'S061', 'new_datetime': '2026-12-22T10:00:00+05:30'},
+             code='invalid_request')
+
+    # Try to log feedback for paused student - should be forbidden
+    call_err(client, 'log_feedback', 'ST013', 'teen',
+             {'student_id': 'ST013', 'text': 'test'},
+             code='invalid_request')
+
+    # Try escalate for paused student - should be forbidden
+    call_err(client, 'escalate_to_coach', 'ST013', 'teen',
+             {'student_id': 'ST013', 'reason': 'test', 'summary': 'test'},
+             code='invalid_request')
+
+    print('Paused student actions test: PASSED')

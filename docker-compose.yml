@@ -1,0 +1,44 @@
+version: "3.9"
+
+services:
+  # PostgreSQL database service
+  postgres:
+    image: postgres:15-alpine
+    container_name: alcovia-postgres
+    environment:
+      POSTGRES_DB: alcovia
+      POSTGRES_USER: alcovia_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:- AlcoviaSDE2026!}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alcovia_user -d alcovia"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Alcovia application service
+  app:
+    build: .
+    container_name: alcovia-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://alcovia_user:${POSTGRES_PASSWORD:- AlcoviaSDE2026!}@postgres:5432/alcovia"
+      SECRET_KEY: ${SECRET_KEY:- AlcoviaSDESecretKey2026!}
+      ALLOWED_HOSTS: "localhost 127.0.0.1 [::1]"
+      RATE_LIMIT_WINDOW_JWT: "60"
+      RATE_LIMIT_WINDOW_ASSIGNMENT: "60"
+      JWT_SECRET_KEY: "${JWT_SECRET:- AlcoviaSDEJWTSecret!}"
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    command: >
+      sh -c "python -m pytest tests -q && uvicorn app.main:app --host 127.0.0.1 --port 8000"
+
+volumes:
+  pg_data:

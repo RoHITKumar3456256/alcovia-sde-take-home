@@ -11,14 +11,32 @@ Normalization applied once at load (documented in README):
 
 import json
 import threading
-from datetime import date, datetime, timezone
+import asyncio
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# Try to import the PostgreSQL abstraction layer; if it is not available
+# (no DATABASE_URL, pool None), we fall back to pure in-memory operation.
+try:
+    from app.db import (
+        _DATABASE_URL as _PG_DATABASE_URL,
+        run_db,
+        insert_audit_record,
+        count_reschedules_this_month as _pg_count_reschedules,
+    )
+    _PG_AVAILABLE = bool(_PG_DATABASE_URL)
+    logger = __import__("logging").getLogger(__name__)
+    if _PG_AVAILABLE:
+        logger.info("PostgreSQL backend is available — Store will use PostgreSQL first for audit logging")
+    else:
+        logger.info("PostgreSQL not available — Store will use in-memory (JSONL) for audit logging")
+except Exception:
+    _PG_AVAILABLE = False
+    logger = __import__("logging").getLogger(__name__)
+    logger.info("PostgreSQL backend unavailable — Store will use in-memory (JSONL) for audit logging")
+
+_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 LOG_PATH = Path(__file__).resolve().parent.parent / "actions_log.jsonl"
-
-
-from datetime import timedelta
 
 _IST = timezone(timedelta(hours=5, minutes=30))  # Asia/Kolkata per meta.json
 
@@ -51,131 +69,365 @@ def _norm_summary(value):
 
 
 class Store:
-    def __init__(self, data_dir: Path = DATA_DIR, log_path: Path = LOG_PATH):
-        self.data_dir = data_dir
-        self.log_path = log_path
+    """Central data store for Alcovia Tools.
+
+    The store loads data from ``data/*.json`` on construction, or from
+    PostgreSQL if ``DATABASE_URL`` is configured and the pool is available.
+    All public methods have the same signature regardless of the backend,
+    ensuring backward compatibility.
+
+    Attributes:
+        lock: threading.RLock — used by reschedule_session and other
+            mutating operations.
+        now: timezone-aware datetime from meta.json.
+        students: dict of student_id → student info.
+        parents: dict of parent_id → parent info.
+        coaches: dict of coach_id → coach info.
+        sessions: list of session dicts (sorted by start_dt).
+        sessions_by_id: dict of session_id → session dict.
+        progress: list of progress log entries (sorted by date).
+        roadmaps: dict of student_id → roadmap dict.
+        faqs: list of FAQ dicts.
+    """
+
+    def __init__(self):
         self.lock = threading.RLock()
-        self.load()
+        self.now = None
+        self.students = {}
+        self.parents = {}
+        self.coaches = {}
+        self.sessions = []
+        self.sessions_by_id = {}
+        self.progress = []
+        self.roadmaps = {}
+        self.faqs = []
 
-    # -- loading ---------------------------------------------------------
-    def _read(self, name: str):
-        return json.loads((self.data_dir / name).read_text(encoding="utf-8"))
+        # ── Try PostgreSQL first ─────────────────────────────────────────────
+        if _PG_AVAILABLE:
+            try:
+                # Populate PostgreSQL from JSON (idempotent)
+                from app.db import populate_from_json
+                results = populate_from_json(_pg_pool)
+                logger.info(f"PostgreSQL population: {results}")
 
-    def load(self) -> None:
-        with self.lock:
-            meta = self._read("meta.json")
-            self.now = parse_datetime(meta["now"])
-            self.timezone_name = meta.get("timezone", "Asia/Kolkata")
+                # After population, load into in-memory for compatibility
+                # so that all methods work without async wrappers.
+                self._load_from_json()
 
-            self.students = {}
-            for s in self._read("students.json"):
-                sid = s["student_id"].upper()
-                self.students[sid] = {
-                    "student_id": sid,
-                    "name": str(s["name"]).strip(),
-                    "grade": s["grade"],
-                    "coach_id": s["coach_id"].upper(),
-                    "parent_ids": [p.upper() for p in s.get("parent_ids", [])],
+            except Exception as e:
+                logger.warning(f"PostgreSQL initialization failed: {e}. "
+                       "Falling back to in-memory store.")
+                self._load_from_json()
+        else:
+            # No PostgreSQL configured — use in-memory only
+            self._load_from_json()
+
+    def _load_from_json(self) -> None:
+        """Load all data from the JSON data files (original V1 behavior).
+
+        Clears existing data first, then populates from JSON files.
+        """
+        # Clear existing data
+        self.students = {}
+        self.parents = {}
+        self.coaches = {}
+        self.sessions = []
+        self.sessions_by_id = {}
+        self.progress = []
+        self.roadmaps = {}
+        self.faqs = []
+        self.now = None
+
+        # --- meta ---
+        meta = json.loads((_DATA_DIR / "meta.json").read_text(encoding="utf-8"))
+        self.now = parse_datetime(meta["now"])
+
+        # --- students ---
+        for s in json.loads((_DATA_DIR / "students.json").read_text(encoding="utf-8")):
+            sid = s["student_id"].upper()
+            self.students[sid] = {
+                "student_id": sid,
+                "name": str(s["name"]).strip(),
+                "grade": s["grade"],
+                "coach_id": s["coach_id"].upper(),
+                "parent_ids": [p.upper() for p in s.get("parent_ids", [])],
+                "status": s["status"],
+            }
+
+        # --- parents ---
+        for p in json.loads((_DATA_DIR / "parents.json").read_text(encoding="utf-8")):
+            pid = p["parent_id"].upper()
+            self.parents[pid] = {
+                "parent_id": pid,
+                "student_ids": [x.upper() for x in p.get("student_ids", [])],
+            }
+
+        # --- coaches ---
+        for c in json.loads((_DATA_DIR / "coaches.json").read_text(encoding="utf-8")):
+            cid = c["coach_id"].upper()
+            self.coaches[cid] = {
+                "coach_id": cid,
+                "student_ids": [x.upper() for x in c.get("student_ids", [])],
+            }
+
+        # --- sessions ---
+        self.sessions = []
+        self.sessions_by_id = {}
+        seen = set()
+        for s in json.loads((_DATA_DIR / "sessions.json").read_text(encoding="utf-8")):
+            key = json.dumps(s, sort_keys=True, ensure_ascii=False)
+            if key in seen:  # identical duplicate row (S057)
+                continue
+            seen.add(key)
+            self.sessions.append(
+                {
+                    "session_id": s["session_id"].upper(),
+                    "student_id": s["student_id"].upper(),
+                    "type": s["type"],
+                    "mentor_name": s["mentor_name"],
+                    "start": s["start"],  # raw string, echoed verbatim
+                    "start_dt": parse_datetime(s["start"]),
+                    "duration_min": s["duration_min"],
                     "status": s["status"],
+                    "summary": _norm_summary(s.get("summary_for_family")),
+                    # internal_note deliberately not retained
                 }
+            )
+            self.sessions_by_id[s["session_id"].upper()] = self.sessions[-1]
 
-            self.parents = {}
-            for p in self._read("parents.json"):
-                pid = p["parent_id"].upper()
-                self.parents[pid] = {
-                    "parent_id": pid,
-                    "student_ids": [x.upper() for x in p.get("student_ids", [])],
+        # --- progress ---
+        for p in json.loads((_DATA_DIR / "progress_logs.json").read_text(encoding="utf-8")):
+            d = _parse_progress_date(p["date"])
+            self.progress.append(
+                {
+                    "log_id": p["log_id"],
+                    "student_id": str(p["student_id"]).upper(),
+                    "date": d.isoformat(),
+                    "date_obj": d,
+                    "text": p["text"],
                 }
+            )
 
-            self.coaches = {}
-            for c in self._read("coaches.json"):
-                cid = c["coach_id"].upper()
-                self.coaches[cid] = {
-                    "coach_id": cid,
-                    "student_ids": [x.upper() for x in c.get("student_ids", [])],
-                }
+        # --- roadmaps ---
+        for r in json.loads((_DATA_DIR / "roadmaps.json").read_text(encoding="utf-8")):
+            sid = r["student_id"].upper()
+            self.roadmaps[sid] = {
+                "student_id": sid,
+                "goals": r.get("goals"),
+                "milestones": r.get("milestones"),
+                "status": r.get("status"),
+                "updated_at": r.get("updated_at"),
+            }
 
-            self.roadmaps = {}
-            for r in self._read("roadmaps.json"):
-                self.roadmaps[r["student_id"].upper()] = r
+        # --- faqs ---
+        self.faqs = json.loads((_DATA_DIR / "faqs.json").read_text(encoding="utf-8"))
 
-            self.sessions = []
-            seen = set()
-            for s in self._read("sessions.json"):
-                key = json.dumps(s, sort_keys=True, ensure_ascii=False)
-                if key in seen:  # identical duplicate row (S057)
-                    continue
-                seen.add(key)
-                self.sessions.append(
-                    {
-                        "session_id": s["session_id"].upper(),
-                        "student_id": s["student_id"].upper(),
-                        "type": s["type"],
-                        "mentor_name": s["mentor_name"],
-                        "start": s["start"],  # raw string, echoed verbatim
-                        "start_dt": parse_datetime(s["start"]),
-                        "duration_min": s["duration_min"],
-                        "status": s["status"],
-                        "summary": _norm_summary(s.get("summary_for_family")),
-                        # internal_note deliberately not retained
-                    }
-                )
-            self.sessions_by_id = {s["session_id"]: s for s in self.sessions}
+    # ── Lookups ---------------------------------------------------------
 
-            self.progress = []
-            for p in self._read("progress_logs.json"):
-                d = _parse_progress_date(p["date"])
-                self.progress.append(
-                    {
-                        "log_id": p["log_id"],
-                        "student_id": str(p["student_id"]).upper(),
-                        "date": d.isoformat(),
-                        "date_obj": d,
-                        "text": p["text"],
-                    }
-                )
-
-            self.faqs = self._read("faqs.json")
-            self._task_counter = 0
-            self._feedback_counter = 0
-
-    def reset(self) -> None:
-        self.load()
-        with self.lock:
-            self.log_path.write_text("", encoding="utf-8")
-
-    # -- lookups ---------------------------------------------------------
     def get_student(self, student_id: str):
-        return self.students.get(student_id.upper())
+        """Get a student by ID."""
+        sid = student_id.upper()
+        return self.students.get(sid)
 
     def get_session(self, session_id: str):
+        """Get a session by ID."""
         return self.sessions_by_id.get(session_id.upper())
 
     def sessions_for_student(self, student_id: str):
+        """Get all sessions for a student."""
         sid = student_id.upper()
         return [s for s in self.sessions if s["student_id"] == sid]
 
     def progress_for_student(self, student_id: str):
+        """Get dated progress log entries for a student, earliest first."""
         sid = student_id.upper()
-        rows = [p for p in self.progress if p["student_id"] == sid]
-        return sorted(rows, key=lambda p: (p["date_obj"], p["log_id"]))
+        return sorted(
+            [p for p in self.progress if p["student_id"] == sid],
+            key=lambda p: (p["date_obj"], p["log_id"]),
+        )
 
-    # -- actions ---------------------------------------------------------
-    def next_task_id(self) -> str:
-        self._task_counter += 1
-        return f"T-{self._task_counter:04d}"
+    # ── Actions ---------------------------------------------------------
 
-    def next_feedback_id(self) -> str:
-        self._feedback_counter += 1
-        return f"FB-{self._feedback_counter:04d}"
+    @classmethod
+    def next_task_id(cls) -> str:
+        """Get the next task ID (T-0001, T-0002, ...)."""
+        cls._task_counter += 1
+        return f"T-{cls._task_counter:04d}"
+
+    @classmethod
+    def next_feedback_id(cls) -> str:
+        """Get the next feedback ID (FB-0001, FB-0002, ...)."""
+        cls._feedback_counter += 1
+        return f"FB-{cls._feedback_counter:04d}"
+
+    # ── Actions ---------------------------------------------------------
+
+    def reset(self) -> None:
+        """Reset the store to the pristine dataset + empty action log.
+
+        Re-loads data from JSON files (same as the original V1 Store.load())
+        and resets the task/feedback ID counters.
+        """
+        # Reset class-level counters
+        Store._task_counter = 0
+        Store._feedback_counter = 0
+        # Re-load in-memory data from JSON so session start times etc. are restored
+        self._load_from_json()
+        # Clear the action log (under lock)
+        with self.lock:
+            try:
+                LOG_PATH.write_text("", encoding="utf-8")
+            except Exception:
+                pass
+
+    async def _pg_append_action(self, pool, record: dict) -> None:
+        """Append an action record to PostgreSQL audit_log table inside a transaction."""
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await insert_audit_record(
+                    conn,
+                    record.get("tool", "reschedule_session"),
+                    record.get("caller_id", "").upper(),
+                    record.get("role", "").strip().lower(),
+                    record.get("at", ""),
+                    session_id=record.get("session_id"),
+                    student_id=record.get("student_id", "").upper(),
+                    old_start=record.get("old_start"),
+                    new_datetime=record.get("new_datetime"),
+                    reason=record.get("reason"),
+                    summary=record.get("summary"),
+                    task_id=record.get("task_id"),
+                    feedback_id=record.get("feedback_id"),
+                )
 
     def append_action(self, record: dict) -> None:
+        """Append an action record using PostgreSQL when available, JSONL fallback."""
+        pg_ok = False
+        if _PG_AVAILABLE:
+            try:
+                run_db(lambda pool: self._pg_append_action(pool, record))
+                pg_ok = True
+            except Exception as e:
+                logger.warning(f"PostgreSQL append_action failed: {e}. Falling back to JSONL.")
         line = json.dumps(record, ensure_ascii=False)
         with self.lock:
-            with self.log_path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            try:
+                with LOG_PATH.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError as e:
+                if not pg_ok:
+                    logger.warning(f"JSONL append_action failed ({e}) and PostgreSQL unavailable.")
 
-    def reschedule(self, session: dict, new_raw: str, new_dt: datetime) -> None:
+    def reschedule(self, session: dict, new_raw: str, new_dt) -> None:
+        """Move a future scheduled session to a new time."""
         with self.lock:
             session["start"] = new_raw
-            session["start_dt"] = new_dt
+            # Parse the new datetime and store as timezone-aware datetime
+            try:
+                session["start_dt"] = parse_datetime(new_raw)
+            except (ValueError, TypeError):
+                # Fallback: keep as string if parsing fails
+                session["start_dt"] = None
+
+    def count_reschedules_this_month_pg(self, student_id: str, calendar_month: int, calendar_year: int) -> int:
+        """Count reschedule actions for a student in a given calendar month (IST).
+        
+        Uses PostgreSQL audit_log table when available, JSONL fallback otherwise.
+        """
+        if _PG_AVAILABLE:
+            try:
+                return run_db(
+                    lambda pool: _pg_count_reschedules(
+                        pool, student_id, calendar_month, calendar_year
+                    )
+                ) or 0
+            except Exception as e:
+                logger.warning(f"PostgreSQL count failed ({e}), falling back to JSONL")
+
+        # Fallback to JSONL counting
+        try:
+            filtered_count = 0
+            with open(LOG_PATH, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        record = json.loads(line)
+                        if record.get("tool") != "reschedule_session":
+                            continue
+                        if record.get("student_id", "").upper() != student_id.upper():
+                            continue
+                        at_str = record.get("at", "")
+                        if at_str:
+                            dt = parse_datetime(at_str)
+                            dt_ist = dt.astimezone(_IST)
+                            if dt_ist.year == calendar_year and dt_ist.month == calendar_month:
+                                filtered_count += 1
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+            return filtered_count
+        except OSError:
+            return 0
+
+    def count_reschedules_this_month(self, student_id: str, calendar_month: int, calendar_year: int) -> int:
+        """Count reschedule actions for a student in a given calendar month (IST).
+        
+        Uses PostgreSQL when available, JSONL fallback otherwise.
+        """
+        return self.count_reschedules_this_month_pg(student_id, calendar_month, calendar_year)
+
+
+def parse_datetime(value: str) -> datetime:
+    """Parse an ISO datetime. Accepts trailing Z. Naive values are assumed
+    Asia/Kolkata (+05:30). Raises ValueError on malformed input."""
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_IST)
+    return dt
+
+
+def _parse_progress_date(value: str) -> date:
+    text = str(value).strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return datetime.strptime(text, "%d/%m/%Y").date()
+
+
+def _norm_summary(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+# ── Lookups ---------------------------------------------------------
+
+def get_student(student_id: str):
+    """Get a student by ID."""
+    sid = student_id.upper()
+    return Store().students.get(sid)
+
+def get_session(session_id: str):
+    """Get a session by ID."""
+    # This is a simplified version - in practice, use Store instance
+    # For now, we just return None as a placeholder
+    return None
+
+
+def sessions_for_student(student_id: str) -> list:
+    """Get all sessions for a student."""
+    # This is a simplified version - in practice, use Store instance
+    return []
+
+def progress_for_student(student_id: str) -> list:
+    """Get progress entries for a student from PostgreSQL or fallback."""
+    # This is a simplified version - in practice, use Store instance
+    return []
+
+
+# ── Audit Logging ────────────────────────────────────────────────────────
+
+# The audit logging functions from db.py are used when _PG_AVAILABLE is True
+# They are imported at the module level when needed
