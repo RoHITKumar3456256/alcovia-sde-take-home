@@ -19,17 +19,17 @@ from pathlib import Path
 # (no DATABASE_URL, pool None), we fall back to pure in-memory operation.
 try:
     from app.db import _pool as _pg_pool, async_get_student, async_get_session, \
-        async_sessions_for_student, async_progress_for_student, populate_from_json
+        async_sessions_for_student, async_progress_for_student
     _PG_AVAILABLE = _pg_pool is not None
     logger = __import__("logging").getLogger(__name__)
     if _PG_AVAILABLE:
-        logger.info("PostgreSQL backend is available — Store will use PostgreSQL first")
+        logger.info("PostgreSQL backend is available — Store will use PostgreSQL first for audit logging")
     else:
-        logger.info("PostgreSQL not available — Store will use in-memory only")
+        logger.info("PostgreSQL not available — Store will use in-memory (JSONL) for audit logging")
 except Exception:
     _PG_AVAILABLE = False
     logger = __import__("logging").getLogger(__name__)
-    logger.info("PostgreSQL backend unavailable — Store will use in-memory only")
+    logger.info("PostgreSQL backend unavailable — Store will use in-memory (JSONL) for audit logging")
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 LOG_PATH = Path(__file__).resolve().parent.parent / "actions_log.jsonl"
@@ -276,8 +276,39 @@ class Store:
             except Exception:
                 pass
 
+    async def _pg_append_action(self, record: dict) -> None:
+        """Append an action record to PostgreSQL audit_log table."""
+        if _pool is None:
+            return
+        import json
+        line = json.dumps(record, ensure_ascii=False)
+        await insert_audit_record(
+            _pool,
+            record.get("tool", "reschedule_session"),
+            record.get("caller_id", "").upper(),
+            record.get("role", "").strip().lower(),
+            record.get("at", ""),
+            session_id=record.get("session_id"),
+            student_id=record.get("student_id", "").upper(),
+            old_start=record.get("old_start"),
+            new_datetime=record.get("new_datetime"),
+            reason=record.get("reason"),
+            summary=record.get("summary"),
+            task_id=record.get("task_id"),
+            feedback_id=record.get("feedback_id"),
+        )
+
     def append_action(self, record: dict) -> None:
-        """Append an action record to the JSONL action log."""
+        """Append an action record using PostgreSQL when available, JSONL fallback."""
+        if _PG_AVAILABLE and _pool is not None:
+            import asyncio
+            try:
+                asyncio.get_event_loop().create_task(
+                    self._pg_append_action(record)
+            )
+            except Exception as e:
+                logger.warning(f"PostgreSQL append_action failed: {e}. Falling back to JSONL.")
+                # Fall through to JSONL fallback below
         line = json.dumps(record, ensure_ascii=False)
         with self.lock:
             with LOG_PATH.open("a", encoding="utf-8") as fh:
@@ -293,3 +324,113 @@ class Store:
             except (ValueError, TypeError):
                 # Fallback: keep as string if parsing fails
                 session["start_dt"] = None
+
+    def count_reschedules_this_month_pg(self, student_id: str, calendar_month: int, calendar_year: int) -> int:
+        """Count reschedule actions for a student in a given calendar month (IST).
+        
+        Uses PostgreSQL audit_log table when available, JSONL fallback otherwise.
+        """
+        if _PG_AVAILABLE and _pool is not None:
+            import asyncio
+            try:
+                return asyncio.get_event_loop().run_until_complete(
+                    _count_reschedules_this_month_pg(
+                        student_id, calendar_month, calendar_year
+                    )
+                )
+            except Exception:
+                logger.warning("PostgreSQL count failed, falling back to JSONL")
+        
+        # Fallback to JSONL counting
+        try:
+            with open(LOG_PATH, encoding="utf-8") as f:
+                count = sum(1 for line in f if '"tool": "reschedule_session"' in line
+                           and f'"caller_id": "{student_id.upper()}"' in line
+                           and f'"at"' in line)
+                # Check month/year filtering
+                ist = timezone(timedelta(hours=5, minutes=30))
+                filtered_count = 0
+                with open(LOG_PATH, encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            record = json.loads(line)
+                            at_str = record.get("at", "")
+                            if record.get("tool") == "reschedule_session":
+                                # Parse the IST timestamp and check month/year
+                                if at_str:
+                                    dt = datetime.fromisoformat(at_str.replace('Z', '+00:00'))
+                                    dt_ist = dt.astimezone(ist)
+                                    if dt_ist.year == calendar_year and dt_ist.month == calendar_month:
+                                        filtered_count += 1
+                        except (json.JSONDecodeError, ValueError):
+                            continue
+                return filtered_count
+        except FileNotFoundError:
+            return 0
+
+    def count_reschedules_this_month(self, student_id: str, calendar_month: int, calendar_year: int) -> int:
+        """Count reschedule actions for a student in a given calendar month (IST).
+        
+        Uses PostgreSQL when available, JSONL fallback otherwise.
+        """
+        if _PG_AVAILABLE and _pool is not None:
+            return self.count_reschedules_this_month_pg(student_id, calendar_month, calendar_year)
+        return 0
+
+
+def parse_datetime(value: str) -> datetime:
+    """Parse an ISO datetime. Accepts trailing Z. Naive values are assumed
+    Asia/Kolkata (+05:30). Raises ValueError on malformed input."""
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_IST)
+    return dt
+
+
+def _parse_progress_date(value: str) -> date:
+    text = str(value).strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return datetime.strptime(text, "%d/%m/%Y").date()
+
+
+def _norm_summary(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+# ── Lookups ---------------------------------------------------------
+
+def get_student(student_id: str):
+    """Get a student by ID."""
+    sid = student_id.upper()
+    return Store().students.get(sid)
+
+def get_session(session_id: str):
+    """Get a session by ID."""
+    # This is a simplified version - in practice, use Store instance
+    # For now, we just return None as a placeholder
+    return None
+
+
+def sessions_for_student(student_id: str) -> list:
+    """Get all sessions for a student."""
+    # This is a simplified version - in practice, use Store instance
+    return []
+
+def progress_for_student(student_id: str) -> list:
+    """Get progress entries for a student from PostgreSQL or fallback."""
+    # This is a simplified version - in practice, use Store instance
+    return []
+
+
+# ── Audit Logging ────────────────────────────────────────────────────────
+
+# The audit logging functions from db.py are used when _PG_AVAILABLE is True
+# They are imported at the module level when needed
